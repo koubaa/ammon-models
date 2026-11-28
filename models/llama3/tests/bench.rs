@@ -79,8 +79,9 @@ fn bench_stories15m() {
         t.elapsed().as_secs_f64()
     };
 
+    step(&mut model);
     let warm = Instant::now();
-    let mut warm_steps = 0u32;
+    let mut warm_steps = 1u32;
     while warm.elapsed() < Duration::from_secs(300) {
         step(&mut model);
         warm_steps += 1;
@@ -95,10 +96,12 @@ fn bench_stories15m() {
     for _ in 0..settle_steps {
         step(&mut model);
     }
-    while warm.elapsed() < Duration::from_secs(300) {
+    let drain = Instant::now();
+    while drain.elapsed() < Duration::from_secs(300) {
         if !model.compiles_pending() {
             break;
         }
+        std::thread::sleep(Duration::from_millis(20));
         step(&mut model);
     }
     assert!(

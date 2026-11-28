@@ -113,14 +113,21 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         pos = (pos + 1) % seq;
         t.elapsed().as_secs_f64()
     };
+    // Prime initial pipeline compilation before starting the fusion/specialization
+    // warmup clock so cold shader compilation on large graphs does not consume the
+    // background compile-drain budget.
+    step(&mut model);
     let warm = Instant::now();
-    let mut warm_steps = 0u32;
+    let mut warm_steps = 1u32;
     while warm.elapsed() < Duration::from_secs(240) {
         step(&mut model);
         warm_steps += 1;
         let (_, _, pending) = model.replay_census().unwrap();
         if !pending && warm_steps >= 2 * seq {
             break;
+        }
+        if pending {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
@@ -130,11 +137,13 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     for _ in 0..settle_steps {
         step(&mut model);
     }
-    while warm.elapsed() < Duration::from_secs(240) {
+    let drain = Instant::now();
+    while drain.elapsed() < Duration::from_secs(240) {
         let (_, _, pending) = model.replay_census().unwrap();
         if !pending {
             break;
         }
+        std::thread::sleep(Duration::from_millis(20));
         step(&mut model);
     }
     let (schemes, nodes, pending) = model.replay_census().unwrap();
@@ -227,9 +236,12 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         times[0] * 1e3,
     );
 
+    model.advance(1 + pos % 7, pos).unwrap();
+    pos = (pos + 1) % seq;
+    ctx.wait_until_idle().unwrap();
     let prefill_warm = Instant::now();
-    let mut prefill_warm_steps = 0u32;
-    while prefill_warm.elapsed() < Duration::from_secs(120) {
+    let mut prefill_warm_steps = 1u32;
+    while prefill_warm.elapsed() < Duration::from_secs(240) {
         for _ in 0..seq.max(4) {
             model.advance(1 + pos % 7, pos).unwrap();
             pos = (pos + 1) % seq;
@@ -240,17 +252,22 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         if !pending && prefill_warm_steps >= 2 * seq {
             break;
         }
+        if pending {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     for _ in 0..settle_steps.max(4) {
         model.advance(1 + pos % 7, pos).unwrap();
         pos = (pos + 1) % seq;
     }
     ctx.wait_until_idle().unwrap();
-    while prefill_warm.elapsed() < Duration::from_secs(120) {
+    let prefill_drain = Instant::now();
+    while prefill_drain.elapsed() < Duration::from_secs(240) {
         let (_, _, pending) = model.prefill_replay_census().unwrap();
         if !pending {
             break;
         }
+        std::thread::sleep(Duration::from_millis(20));
         model.advance(1 + pos % 7, pos).unwrap();
         pos = (pos + 1) % seq;
         ctx.wait_until_idle().unwrap();
