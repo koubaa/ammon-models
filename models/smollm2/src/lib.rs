@@ -12,7 +12,7 @@ pub mod model;
 
 pub use config::{Config, SMOLLM2_135M_CONFIG};
 pub use layer::LayerSpec;
-pub use weights::{interleave_rope_rows, HostWeights, SlabBuilder, WeightMap, WeightSlice};
+pub use weights::{Element, HostWeights, SlabBuilder, WeightMap, WeightSlice};
 
 /// Hugging Face repository and revision `tools/fetch_assets.py` pins.
 pub const REPO: &str = "HuggingFaceTB/SmolLM2-135M";

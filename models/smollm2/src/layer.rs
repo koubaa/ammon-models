@@ -7,9 +7,7 @@ use crate::weights::WeightSlice;
 #[derive(Clone, Debug)]
 pub struct LayerSpec {
     pub attn_norm: WeightSlice,
-    /// Rows interleaved per head for adjacent-pair RoPE.
     pub query: WeightSlice,
-    /// Rows interleaved per head for adjacent-pair RoPE.
     pub key: WeightSlice,
     pub value: WeightSlice,
     pub output: WeightSlice,

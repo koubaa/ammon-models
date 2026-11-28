@@ -1,6 +1,6 @@
 # smollm2
 
-[SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) on [Ammon](https://github.com/koubaa/ammon) and [Goldy](https://github.com/koubaa/goldy): a Hugging Face Llama checkpoint with grouped-query attention (9 query heads over 3 KV heads of 64), RoPE base 100000, RMSNorm eps 1e-5, SiLU-gated MLPs, and tied embeddings. The checkpoint is BF16; this crate widens it to f32 on load, which is exact.
+[SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) on [Ammon](https://github.com/koubaa/ammon) and [Goldy](https://github.com/koubaa/goldy): a Hugging Face Llama checkpoint with grouped-query attention (9 query heads over 3 KV heads of 64), RoPE base 100000, RMSNorm eps 1e-5, SiLU-gated MLPs, and tied embeddings. The checkpoint is BF16, and the weights stay BF16 on the device.
 
 There is no CPU transformer and there are no kernels here. The crate maps the checkpoint onto Ammon modules and records the graph; Goldy's automatic fusion decides the dispatches.
 
@@ -49,8 +49,8 @@ The bench is steady-state and Relaxed only. It cycles positions over a 256-token
 
 ## Goldy mapping
 
-- Weights: each tensor widened from BF16 to f32 and packed in checkpoint order onto f32 slabs of at most 128 MiB, so each slab binds within lavapipe's storage-buffer range; no tensor straddles slabs. The LM head is a view of the embedding table.
-- RoPE layout: Hugging Face Llama rotates each head's halves; Ammon rotates adjacent pairs at the same frequencies. Packing interleaves each head's `q_proj` and `k_proj` rows, which leaves every Q·K score unchanged. V and the output projection keep their order.
-- Modules: one shared set (`Embedding`, `CausalAttentionBlock` with `with_rope_theta(100000)`, `SwiGluBlock`, `RmsNorm`, `Linear`) records every layer; a `LayerSpec` is only where a layer's weights live on the slabs.
+- Weights: matrices stay BF16, as stored, and are packed in checkpoint order onto byte slabs of at most 128 MiB, so each slab binds within lavapipe's storage-buffer range; no tensor straddles slabs. The projections, the embedding gather, and the tied LM head read BF16 on the device and accumulate in f32. The 61 norm gains are widened to f32 (exact) and packed after the matrices. The LM head is a view of the embedding table.
+- RoPE layout: Hugging Face Llama rotates each head's halves; the attention block runs `RopeLayout::SplitHalves`, so Q and K rows stay in checkpoint order.
+- Modules: one shared set (`Embedding`, `CausalAttentionBlock` with `with_rope_theta(100000)` and `with_rope_layout(RopeLayout::SplitHalves)`, `SwiGluBlock`, `RmsNorm`, `Linear`) records every layer; a `LayerSpec` is only where a layer's weights live on the slabs.
 - State: Ammon `KvCache` (one key and one value tensor over all layers, `[layers, seq, 3, 64]`), the residual `x`, the logits, and the `DecodeStep` parcel. Block intermediates and the final-norm output are `Scheme::temporary_tensor` scratch.
 - Scheme: one retained scheme per token under `configure_inference_scheme`, automatic fusion on (`GOLDY_FUSION=0` opts out). Groups are `embed`, `layerN/attn`, `layerN/ffn`, and `tail`. `DecodeStep { token, position }` is tendered on the scheme's deposit; logits are claimed from a host sink.

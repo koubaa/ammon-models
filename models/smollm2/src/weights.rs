@@ -1,15 +1,15 @@
-//! Host packing of a Hugging Face Llama checkpoint onto f32 weight slabs.
+//! Host packing of a Hugging Face Llama checkpoint onto weight slabs.
 //!
-//! The checkpoint stores BF16. Each tensor is widened to f32 (exact) and packed
-//! in checkpoint order onto slabs of at most [`SLAB_ELEMENTS`] values, so every
-//! slab binds within Vulkan's storage-buffer range on lavapipe (128 MiB). A
-//! tensor never straddles two slabs.
+//! Matrices keep the checkpoint's element type (BF16 for SmolLM2) and are packed
+//! as stored; Ammon's blocks read BF16 weights on the device. Norm gains are
+//! widened to f32 (exact), which Ammon's RMSNorm reads. Matrices are packed in
+//! checkpoint order, then the gains, onto slabs of at most [`SLAB_BYTES`], so every slab binds
+//! within Vulkan's storage-buffer range on lavapipe (128 MiB). A tensor never
+//! straddles two slabs.
 //!
-//! Hugging Face Llama rotates each head's halves (`rotate_half`): dimension `i`
-//! pairs with `i + head / 2`. Ammon rotates adjacent pairs `(2i, 2i + 1)` at
-//! the same frequency. Interleaving the rows of `q_proj` and `k_proj` per head
-//! maps one onto the other, and since Q and K move together their dot products
-//! are unchanged. V and the output projection keep their order.
+//! Hugging Face Llama rotates each head's halves (`rotate_half`); the attention
+//! block is configured with [`ammon::RopeLayout::SplitHalves`], so Q and K rows
+//! stay in checkpoint order.
 
 use crate::config::Config;
 use crate::layer::LayerSpec;
@@ -17,20 +17,46 @@ use ammon::checkpoint::MappedCheckpoint;
 use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
 
-/// Largest slab, in f32 values: 128 MiB.
-pub const SLAB_ELEMENTS: u32 = 1 << 25;
+/// Largest slab: 128 MiB.
+pub const SLAB_BYTES: u64 = 128 << 20;
 
-/// Where one tensor lives: a slab, an element offset into it, and its shape.
+/// How a tensor's elements are stored on its slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    F32,
+    Bf16,
+}
+
+impl Element {
+    pub fn bytes(self) -> u64 {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn dtype(self) -> goldy::TensorDType {
+        match self {
+            Self::F32 => goldy::TensorDType::F32,
+            Self::Bf16 => goldy::TensorDType::BF16,
+        }
+    }
+}
+
+/// Where one tensor lives: a slab, an offset into it counted in the tensor's
+/// own elements, and its shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WeightSlice {
     pub slab: usize,
-    pub offset: u32,
+    pub offset: u64,
+    pub element: Element,
     pub dims: Vec<u32>,
 }
 
 impl WeightSlice {
-    pub fn numel(&self) -> u32 {
-        self.dims.iter().product()
+    pub fn numel(&self) -> u64 {
+        self.dims.iter().map(|&d| u64::from(d)).product()
     }
 
     #[cfg(feature = "gpu")]
@@ -41,81 +67,74 @@ impl WeightSlice {
         let shape = goldy::TensorShape::from_dims(&self.dims)?;
         Ok(goldy::TensorView::packed_at(
             slab.buffer(),
-            goldy::TensorDType::F32,
-            u64::from(self.offset),
+            self.element.dtype(),
+            self.offset,
             shape,
         )?)
     }
 }
 
-/// Packs tensors onto slabs of at most `limit` values each.
+/// Packs tensors onto slabs of at most `limit` bytes each, every tensor aligned
+/// to its element size.
 pub struct SlabBuilder {
-    limit: u32,
-    slabs: Vec<Vec<f32>>,
+    limit: u64,
+    slabs: Vec<Vec<u8>>,
 }
 
 impl SlabBuilder {
-    pub fn new(limit: u32) -> Self {
+    pub fn new(limit: u64) -> Self {
         Self {
             limit,
             slabs: Vec::new(),
         }
     }
 
-    pub fn push(&mut self, values: &[f32], dims: &[u32]) -> Result<WeightSlice> {
+    pub fn push(&mut self, bytes: &[u8], element: Element, dims: &[u32]) -> Result<WeightSlice> {
+        let size = element.bytes();
         let numel: u64 = dims.iter().map(|&d| u64::from(d)).product();
         ensure!(
-            numel == values.len() as u64,
-            "tensor {dims:?} needs {numel} values, got {}",
-            values.len()
+            numel * size == bytes.len() as u64,
+            "tensor {dims:?} needs {} bytes, got {}",
+            numel * size,
+            bytes.len()
         );
         ensure!(
-            numel <= u64::from(self.limit),
-            "tensor {dims:?} ({numel} values) exceeds the {}-value slab",
+            bytes.len() as u64 <= self.limit,
+            "tensor {dims:?} ({} bytes) exceeds the {}-byte slab",
+            bytes.len(),
             self.limit
         );
+        let start = |slab: &Vec<u8>| (slab.len() as u64).next_multiple_of(size);
         let fits = self
             .slabs
             .last()
-            .is_some_and(|slab| slab.len() as u64 + numel <= u64::from(self.limit));
+            .is_some_and(|slab| start(slab) + bytes.len() as u64 <= self.limit);
         if !fits {
             self.slabs.push(Vec::new());
         }
         let slab = self.slabs.len() - 1;
         let current = &mut self.slabs[slab];
-        let offset = current.len() as u32;
-        current.extend_from_slice(values);
+        let at = start(current);
+        current.resize(at as usize, 0);
+        current.extend_from_slice(bytes);
         Ok(WeightSlice {
             slab,
-            offset,
+            offset: at / size,
+            element,
             dims: dims.to_vec(),
         })
     }
 
-    pub fn finish(self) -> Vec<Vec<f32>> {
+    /// Each slab's bytes, padded to whole 32-bit words.
+    pub fn finish(self) -> Vec<Vec<u8>> {
         self.slabs
+            .into_iter()
+            .map(|mut slab| {
+                slab.resize(slab.len().next_multiple_of(4), 0);
+                slab
+            })
+            .collect()
     }
-}
-
-/// Interleave each head's rows from `[first half | second half]` into
-/// adjacent pairs: output row `2i` is input row `i`, row `2i + 1` is row
-/// `i + head_dim / 2`.
-pub fn interleave_rope_rows(rows: &[f32], heads: u32, head_dim: u32, cols: u32) -> Vec<f32> {
-    let (heads, head_dim, cols) = (heads as usize, head_dim as usize, cols as usize);
-    assert_eq!(rows.len(), heads * head_dim * cols);
-    let half = head_dim / 2;
-    let mut out = vec![0.0; rows.len()];
-    for head in 0..heads {
-        let base = head * head_dim;
-        for i in 0..half {
-            for (dst, src) in [(2 * i, i), (2 * i + 1, i + half)] {
-                let to = (base + dst) * cols;
-                let from = (base + src) * cols;
-                out[to..to + cols].copy_from_slice(&rows[from..from + cols]);
-            }
-        }
-    }
-    out
 }
 
 /// Every tensor's slice. `lm_head` is `embed` when the embeddings are tied.
@@ -127,10 +146,10 @@ pub struct WeightMap {
     pub lm_head: WeightSlice,
 }
 
-/// A checkpoint widened to f32 and packed, ready to upload.
+/// A packed checkpoint, ready to upload.
 pub struct HostWeights {
     pub config: Config,
-    pub slabs: Vec<Vec<f32>>,
+    pub slabs: Vec<Vec<u8>>,
     pub map: WeightMap,
 }
 
@@ -142,65 +161,97 @@ impl HostWeights {
         let path = dir.join("model.safetensors");
         let checkpoint = MappedCheckpoint::open(&path)
             .with_context(|| format!("open checkpoint {}", path.display()))?;
-        Self::pack(config, &checkpoint, SLAB_ELEMENTS)
+        Self::pack(config, &checkpoint, SLAB_BYTES)
     }
 
-    pub fn pack(config: Config, checkpoint: &MappedCheckpoint, limit: u32) -> Result<Self> {
+    pub fn pack(config: Config, checkpoint: &MappedCheckpoint, limit: u64) -> Result<Self> {
         config.validate()?;
         let mut builder = SlabBuilder::new(limit);
         let (hidden, inter, kv) = (config.hidden, config.intermediate, config.kv_dim());
-        let mut take = |name: &str, dims: &[u32], rope_heads: Option<u32>| -> Result<WeightSlice> {
+        let check = |name: &str, dims: &[u32]| -> Result<()> {
             let tensor = checkpoint.get(name)?;
             let want: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
             if tensor.shape != want {
                 bail!("`{name}` is {:?}, expected {dims:?}", tensor.shape);
             }
-            let mut values = read_f32(checkpoint, name)?;
-            if let Some(heads) = rope_heads {
-                if !config.rope_interleaved {
-                    values = interleave_rope_rows(&values, heads, config.head_dim, dims[1]);
-                }
-            }
-            builder.push(&values, dims)
+            Ok(())
+        };
+        let mut matrix = |name: &str, dims: &[u32]| -> Result<WeightSlice> {
+            check(name, dims)?;
+            let tensor = checkpoint.get(name)?;
+            let element = match tensor.dtype.as_str() {
+                "F32" => Element::F32,
+                "BF16" => Element::Bf16,
+                other => bail!("`{name}` is {other}; matrices are F32 or BF16"),
+            };
+            builder.push(checkpoint.bytes(tensor), element, dims)
+        };
+        let mut gains = Vec::new();
+        let mut gain = |name: &str| -> Result<usize> {
+            gains.push((name.to_string(), read_f32(checkpoint, name)?));
+            Ok(gains.len() - 1)
         };
 
-        let embed = take("model.embed_tokens.weight", &[config.vocab, hidden], None)?;
+        let embed = matrix("model.embed_tokens.weight", &[config.vocab, hidden])?;
         let mut layers = Vec::with_capacity(config.layers as usize);
+        let mut norms = Vec::with_capacity(config.layers as usize);
         for layer in 0..config.layers {
             let name = |suffix: &str| format!("model.layers.{layer}.{suffix}");
-            layers.push(LayerSpec {
-                attn_norm: take(&name("input_layernorm.weight"), &[hidden], None)?,
-                query: take(
-                    &name("self_attn.q_proj.weight"),
-                    &[hidden, hidden],
-                    Some(config.q_heads),
-                )?,
-                key: take(
-                    &name("self_attn.k_proj.weight"),
-                    &[kv, hidden],
-                    Some(config.kv_heads),
-                )?,
-                value: take(&name("self_attn.v_proj.weight"), &[kv, hidden], None)?,
-                output: take(&name("self_attn.o_proj.weight"), &[hidden, hidden], None)?,
-                mlp_norm: take(&name("post_attention_layernorm.weight"), &[hidden], None)?,
-                gate: take(&name("mlp.gate_proj.weight"), &[inter, hidden], None)?,
-                up: take(&name("mlp.up_proj.weight"), &[inter, hidden], None)?,
-                down: take(&name("mlp.down_proj.weight"), &[hidden, inter], None)?,
-            });
+            norms.push((
+                gain(&name("input_layernorm.weight"))?,
+                gain(&name("post_attention_layernorm.weight"))?,
+            ));
+            layers.push([
+                matrix(&name("self_attn.q_proj.weight"), &[hidden, hidden])?,
+                matrix(&name("self_attn.k_proj.weight"), &[kv, hidden])?,
+                matrix(&name("self_attn.v_proj.weight"), &[kv, hidden])?,
+                matrix(&name("self_attn.o_proj.weight"), &[hidden, hidden])?,
+                matrix(&name("mlp.gate_proj.weight"), &[inter, hidden])?,
+                matrix(&name("mlp.up_proj.weight"), &[inter, hidden])?,
+                matrix(&name("mlp.down_proj.weight"), &[hidden, inter])?,
+            ]);
         }
-        let final_norm = take("model.norm.weight", &[hidden], None)?;
+        let final_gain = gain("model.norm.weight")?;
         let lm_head = if config.tie_word_embeddings {
             embed.clone()
         } else {
-            take("lm_head.weight", &[config.vocab, hidden], None)?
+            matrix("lm_head.weight", &[config.vocab, hidden])?
         };
+
+        let mut packed = Vec::with_capacity(gains.len());
+        for (name, values) in &gains {
+            ensure!(
+                values.len() == hidden as usize,
+                "`{name}` has {} values, expected {hidden}",
+                values.len()
+            );
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            packed.push(builder.push(&bytes, Element::F32, &[hidden])?);
+        }
+        let layers = layers
+            .into_iter()
+            .zip(norms)
+            .map(
+                |([query, key, value, output, gate, up, down], (attn, mlp))| LayerSpec {
+                    attn_norm: packed[attn].clone(),
+                    query,
+                    key,
+                    value,
+                    output,
+                    mlp_norm: packed[mlp].clone(),
+                    gate,
+                    up,
+                    down,
+                },
+            )
+            .collect();
         Ok(Self {
             config,
             slabs: builder.finish(),
             map: WeightMap {
                 embed,
                 layers,
-                final_norm,
+                final_norm: packed[final_gain].clone(),
                 lm_head,
             },
         })
@@ -234,64 +285,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interleaving_pairs_each_heads_halves() {
-        // Two heads of four, one column: rows [a0 a1 a2 a3 | b0 b1 b2 b3].
-        let rows = [0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0];
-        let out = interleave_rope_rows(&rows, 2, 4, 1);
-        assert_eq!(out, [0.0, 2.0, 1.0, 3.0, 10.0, 12.0, 11.0, 13.0]);
-    }
-
-    /// The interleaved rows under adjacent-pair RoPE give the same scores as the
-    /// stored rows under `rotate_half`.
-    #[test]
-    fn interleaved_pair_rope_matches_rotate_half_scores() {
-        let (head, theta, pos) = (8usize, 100_000.0f64, 13.0f64);
-        let q: Vec<f64> = (0..head).map(|i| (i as f64 * 0.37).sin()).collect();
-        let k: Vec<f64> = (0..head).map(|i| (i as f64 * 0.91).cos()).collect();
-        let angle = |pair: usize| pos * theta.powf(-((2 * pair) as f64) / head as f64);
-        let rotate_half = |v: &[f64]| {
-            let half = head / 2;
-            let mut out = vec![0.0; head];
-            for i in 0..half {
-                let (c, s) = (angle(i).cos(), angle(i).sin());
-                out[i] = v[i] * c - v[i + half] * s;
-                out[i + half] = v[i + half] * c + v[i] * s;
-            }
-            out
-        };
-        let adjacent = |v: &[f64]| {
-            let mut out = vec![0.0; head];
-            for i in 0..head / 2 {
-                let (c, s) = (angle(i).cos(), angle(i).sin());
-                out[2 * i] = v[2 * i] * c - v[2 * i + 1] * s;
-                out[2 * i + 1] = v[2 * i] * s + v[2 * i + 1] * c;
-            }
-            out
-        };
-        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let as_f32 = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
-        let widen = |v: Vec<f32>| v.into_iter().map(f64::from).collect::<Vec<_>>();
-        let qi = widen(interleave_rope_rows(&as_f32(&q), 1, head as u32, 1));
-        let ki = widen(interleave_rope_rows(&as_f32(&k), 1, head as u32, 1));
-        let (q, k) = (widen(as_f32(&q)), widen(as_f32(&k)));
-        let want = dot(&rotate_half(&q), &rotate_half(&k));
-        let got = dot(&adjacent(&qi), &adjacent(&ki));
-        assert!((want - got).abs() < 1e-12, "{want} vs {got}");
-    }
-
-    #[test]
     fn slabs_split_without_straddling() {
-        let mut builder = SlabBuilder::new(10);
-        let a = builder.push(&[1.0; 6], &[2, 3]).unwrap();
-        let b = builder.push(&[2.0; 4], &[4]).unwrap();
-        let c = builder.push(&[3.0; 2], &[2]).unwrap();
-        assert!(builder.push(&[0.0; 11], &[11]).is_err());
+        let mut builder = SlabBuilder::new(20);
+        let a = builder.push(&[1; 12], Element::Bf16, &[2, 3]).unwrap();
+        let b = builder.push(&[2; 8], Element::F32, &[2]).unwrap();
+        let c = builder.push(&[3; 4], Element::Bf16, &[2]).unwrap();
+        assert!(builder.push(&[0; 24], Element::F32, &[6]).is_err());
         assert_eq!((a.slab, a.offset), (0, 0));
-        assert_eq!((b.slab, b.offset), (0, 6));
+        assert_eq!((b.slab, b.offset), (0, 3));
         assert_eq!((c.slab, c.offset), (1, 0));
         let slabs = builder.finish();
         assert_eq!(slabs.len(), 2);
-        assert_eq!(slabs[0].len(), 10);
-        assert_eq!(slabs[1], [3.0, 3.0]);
+        assert_eq!(slabs[0].len(), 20);
+        assert_eq!(slabs[1], [3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn a_tensor_starts_on_its_element_size() {
+        let mut builder = SlabBuilder::new(64);
+        let a = builder.push(&[1; 6], Element::Bf16, &[3]).unwrap();
+        let b = builder.push(&[2; 4], Element::F32, &[1]).unwrap();
+        let c = builder.push(&[3; 2], Element::Bf16, &[1]).unwrap();
+        assert_eq!((a.offset, b.offset, c.offset), (0, 2, 6));
+        let slabs = builder.finish();
+        assert_eq!(slabs[0], [1, 1, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 3, 3, 0, 0]);
     }
 }

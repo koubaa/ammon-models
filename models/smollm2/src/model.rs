@@ -8,12 +8,12 @@
 //! across all layers). Everything else is scheme-scoped temporary scratch.
 
 use crate::config::Config;
-use crate::weights::{HostWeights, WeightMap, SLAB_ELEMENTS};
+use crate::weights::{HostWeights, WeightMap, SLAB_BYTES};
 use ammon::gpu::create_runtime;
 use ammon::kernels::DecodeStep;
 use ammon::{
     configure_inference_scheme, AutoregressiveModel, CausalAttentionBlock, Embedding, KvCache,
-    Linear, LogitsView, RmsNorm, SwiGluBlock,
+    Linear, LogitsView, RmsNorm, RopeLayout, SwiGluBlock,
 };
 use anyhow::{ensure, Context, Result};
 use goldy::{
@@ -55,7 +55,8 @@ impl DecoderModules {
                 seq_len,
                 config.rms_eps,
             )?
-            .with_rope_theta(config.rope_theta)?,
+            .with_rope_theta(config.rope_theta)?
+            .with_rope_layout(RopeLayout::SplitHalves),
             mlp: SwiGluBlock::with_eps(
                 runtime,
                 config.hidden,
@@ -95,19 +96,20 @@ impl Model {
             "seq_len {seq_len} must be in 1..={}",
             config.max_positions
         );
-        let cache_values =
-            u64::from(config.layers) * u64::from(seq_len) * u64::from(config.kv_dim());
+        let cache_bytes =
+            u64::from(config.layers) * u64::from(seq_len) * u64::from(config.kv_dim()) * 4;
         ensure!(
-            cache_values <= u64::from(SLAB_ELEMENTS),
-            "a {seq_len}-position KV cache needs {cache_values} values per tensor, over the \
-             {SLAB_ELEMENTS}-value storage-buffer slab"
+            cache_bytes <= SLAB_BYTES,
+            "a {seq_len}-position KV cache needs {cache_bytes} bytes per tensor, over the \
+             {SLAB_BYTES}-byte storage-buffer slab"
         );
         let ctx = runtime.create_context().context("create GPU context")?;
         let slabs = weights
             .slabs
             .iter()
-            .map(|values| {
-                Tensor::from_f32(runtime, TensorShape::vector(values.len() as u32), values)
+            .map(|bytes| {
+                let words = TensorShape::vector((bytes.len() / 4) as u32);
+                Tensor::from_bytes(runtime, words, TensorDType::U32, bytes)
                     .context("upload weight slab")
             })
             .collect::<Result<Vec<_>>>()?;

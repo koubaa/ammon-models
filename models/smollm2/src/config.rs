@@ -16,9 +16,6 @@ pub struct Config {
     pub vocab: u32,
     pub max_positions: u32,
     pub rope_theta: f32,
-    /// Whether the checkpoint's Q/K rows already rotate adjacent pairs. Hugging
-    /// Face Llama checkpoints rotate halves (`rotate_half`) and say `false`.
-    pub rope_interleaved: bool,
     pub rms_eps: f32,
     pub tie_word_embeddings: bool,
     pub eos_token: Option<u32>,
@@ -70,7 +67,6 @@ impl Config {
             vocab: field(&json, "vocab_size")?,
             max_positions: field(&json, "max_position_embeddings")?,
             rope_theta: json["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
-            rope_interleaved: json["rope_interleaved"].as_bool().unwrap_or(false),
             rms_eps: json["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
             tie_word_embeddings: json["tie_word_embeddings"].as_bool().unwrap_or(false),
             eos_token: json["eos_token_id"]
@@ -147,7 +143,6 @@ pub const SMOLLM2_135M_CONFIG: &str = r#"{
   "num_key_value_heads": 3,
   "pretraining_tp": 1,
   "rms_norm_eps": 1e-05,
-  "rope_interleaved": false,
   "rope_scaling": null,
   "rope_theta": 100000,
   "tie_word_embeddings": true,
@@ -176,7 +171,6 @@ mod tests {
                 vocab: 49152,
                 max_positions: 8192,
                 rope_theta: 100_000.0,
-                rope_interleaved: false,
                 rms_eps: 1e-5,
                 tie_word_embeddings: true,
                 eos_token: Some(0),
