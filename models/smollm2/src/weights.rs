@@ -155,7 +155,7 @@ impl HostWeights {
             if tensor.shape != want {
                 bail!("`{name}` is {:?}, expected {dims:?}", tensor.shape);
             }
-            let mut values = checkpoint.read_f32(name)?;
+            let mut values = read_f32(checkpoint, name)?;
             if let Some(heads) = rope_heads {
                 if !config.rope_interleaved {
                     values = interleave_rope_rows(&values, heads, config.head_dim, dims[1]);
@@ -204,6 +204,28 @@ impl HostWeights {
                 lm_head,
             },
         })
+    }
+}
+
+/// One tensor's values as f32. A BF16 value is the high half of an f32, so
+/// widening it is exact.
+fn read_f32(checkpoint: &MappedCheckpoint, name: &str) -> Result<Vec<f32>> {
+    let tensor = checkpoint.get(name)?;
+    let bytes = checkpoint.bytes(tensor);
+    match tensor.dtype.as_str() {
+        "F32" => Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()),
+        "BF16" => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+            .collect()),
+        other => bail!("`{name}` is {other}; only F32 and BF16 widen to f32"),
     }
 }
 
