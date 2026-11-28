@@ -241,7 +241,7 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
             break;
         }
     }
-    for _ in 0..settle_steps {
+    for _ in 0..settle_steps.max(4) {
         model.advance(1 + pos % 7, pos).unwrap();
         pos = (pos + 1) % seq;
     }
