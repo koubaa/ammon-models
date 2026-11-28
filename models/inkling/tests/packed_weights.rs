@@ -198,7 +198,7 @@ fn real_mini_layers_when_present() {
     let linear = Linear::new(&device).unwrap();
     let mut scheme = Scheme::new(&ctx);
     linear
-        .record_bf16(&mut scheme, weight.view(), x.view(), out.view())
+        .record(&mut scheme, weight.view(), x.view(), out.view())
         .unwrap();
     let got = read_f32(&mut scheme, out.buffer());
     let err = max_abs(&got, &expect);
