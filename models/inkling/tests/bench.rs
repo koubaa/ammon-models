@@ -78,6 +78,26 @@ fn thread_cpu_ns() -> u64 {
     0
 }
 
+fn format_gpu_overlap(
+    before: goldy::ContextGpuTiming,
+    after: goldy::ContextGpuTiming,
+    wall_secs: f64,
+    steps: u32,
+) -> String {
+    let cbs = after
+        .completed_command_buffers
+        .saturating_sub(before.completed_command_buffers);
+    if cbs == 0 || steps == 0 || wall_secs <= 0.0 {
+        return "gpu_busy n/a".into();
+    }
+    let busy_ns = after.busy_ns.saturating_sub(before.busy_ns);
+    let busy_secs = (busy_ns as f64 / 1e9).min(wall_secs);
+    let busy_ms = busy_secs * 1e3 / f64::from(steps);
+    let idle_pct = ((wall_secs - busy_secs).max(0.0) / wall_secs) * 100.0;
+    let cbs_per_tok = cbs as f64 / f64::from(steps);
+    format!("gpu_busy {busy_ms:.2} ms gpu_idle {idle_pct:.1}% gpu_cbs/token {cbs_per_tok:.1}")
+}
+
 fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     let device = create_runtime().expect("runtime");
     let ctx = device.create_context().unwrap();
@@ -157,10 +177,17 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(if name == "micro" { 128 } else { 64 });
+    ctx.wait_until_idle().unwrap();
     let before = model.replay_totals().unwrap();
+    let gpu_before = ctx.gpu_timing();
     let cpu_before = thread_cpu_ns();
+    let wall_start = Instant::now();
     let mut times: Vec<f64> = (0..timed_steps).map(|_| step(&mut model)).collect();
+    ctx.wait_until_idle().unwrap();
+    let wall_secs = wall_start.elapsed().as_secs_f64();
     let host_ms = (thread_cpu_ns() - cpu_before) as f64 / 1e6 / f64::from(timed_steps);
+    let gpu_after = ctx.gpu_timing();
+    let gpu_summary = format_gpu_overlap(gpu_before, gpu_after, wall_secs, timed_steps);
     let after = model.replay_totals().unwrap();
     let records = after[0] - before[0];
     let topology_records = after[1] - before[1];
@@ -189,7 +216,7 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     println!(
         "BENCH {name} lp_threads={} warm_steps={warm_steps} settle_steps={settle_steps} timed_steps={timed_steps} \
          submits/token={schemes} executed_nodes/token={nodes} records={records} \
-         median {:.2} ms ({:.2} tok/s) mean {:.2} ms ({:.2} tok/s) p10 {:.2} ms p90 {:.2} ms min {:.2} ms host_cpu {host_ms:.2} ms",
+         median {:.2} ms ({:.2} tok/s) mean {:.2} ms ({:.2} tok/s) p10 {:.2} ms p90 {:.2} ms min {:.2} ms host_cpu {host_ms:.2} ms {gpu_summary}",
         std::env::var("LP_NUM_THREADS").unwrap_or_else(|_| "default".into()),
         median * 1e3,
         1.0 / median,
@@ -233,7 +260,9 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         !prefill_pending,
         "prefill compiles still pending after warmup and settle"
     );
+    ctx.wait_until_idle().unwrap();
     let prefill_before = model.prefill_replay_totals().unwrap();
+    let prefill_gpu_before = ctx.gpu_timing();
     let prefill_cpu_before = thread_cpu_ns();
     let prefill_wall = Instant::now();
     for _ in 0..timed_steps {
@@ -244,6 +273,13 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     let prefill_elapsed = prefill_wall.elapsed().as_secs_f64();
     let prefill_host_ms =
         (thread_cpu_ns() - prefill_cpu_before) as f64 / 1e6 / f64::from(timed_steps);
+    let prefill_gpu_after = ctx.gpu_timing();
+    let prefill_gpu_summary = format_gpu_overlap(
+        prefill_gpu_before,
+        prefill_gpu_after,
+        prefill_elapsed,
+        timed_steps,
+    );
     let prefill_after = model.prefill_replay_totals().unwrap();
     let prefill_records = prefill_after[0] - prefill_before[0];
     let prefill_topology = prefill_after[1] - prefill_before[1];
@@ -259,7 +295,7 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     println!(
         "BENCH {name}_prefill lp_threads={} warm_steps={prefill_warm_steps} settle_steps={settle_steps} timed_steps={timed_steps} \
          submits/token={prefill_schemes} executed_nodes/token={prefill_nodes} records={prefill_records} \
-         mean {:.2} ms ({:.2} tok/s) host_cpu {prefill_host_ms:.2} ms",
+         mean {:.2} ms ({:.2} tok/s) host_cpu {prefill_host_ms:.2} ms {prefill_gpu_summary}",
         std::env::var("LP_NUM_THREADS").unwrap_or_else(|_| "default".into()),
         prefill_mean * 1e3,
         1.0 / prefill_mean,
