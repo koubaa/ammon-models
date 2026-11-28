@@ -102,6 +102,19 @@ jobs:
       - name: Vulkan tests
         working-directory: ammon-models
         run: cargo test -p inkling-goldy --features vulkan -- --test-threads=1
+      - name: Steady-state bench (Relaxed)
+        working-directory: ammon-models
+        env:
+          AMMON_ARITHMETIC_POLICY: relaxed
+        run: |
+          set -euo pipefail
+          cargo test --release -p inkling-goldy --features vulkan --test bench \
+            -- --ignored --nocapture --test-threads=1 \
+            | tee /tmp/bench.txt
+          {
+            echo "### Steady-state Inkling lavapipe (Relaxed)"
+            grep -o 'BENCH.*' /tmp/bench.txt
+          } >> "$GITHUB_STEP_SUMMARY"
 
   tinystories-lavapipe:
     runs-on: ubuntu-24.04

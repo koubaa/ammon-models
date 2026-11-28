@@ -80,29 +80,38 @@ fn bench_stories15m() {
     };
 
     step(&mut model);
+    let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(64);
     let warm = Instant::now();
     let mut warm_steps = 1u32;
     while warm.elapsed() < Duration::from_secs(300) {
         step(&mut model);
         warm_steps += 1;
-        if !model.compiles_pending() && warm_steps >= 2 * seq {
+        let pending = model.compiles_pending();
+        if !pending && warm_steps >= 2 * seq {
             break;
         }
-    }
-    let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(64);
-    for _ in 0..settle_steps {
-        step(&mut model);
+        if pending && warm.elapsed() >= Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     let drain = Instant::now();
-    while drain.elapsed() < Duration::from_secs(300) {
-        if !model.compiles_pending() {
+    loop {
+        for _ in 0..settle_steps {
+            step(&mut model);
+        }
+        if !model.compiles_pending() || drain.elapsed() >= Duration::from_secs(300) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
-        step(&mut model);
+        while drain.elapsed() < Duration::from_secs(300) {
+            if !model.compiles_pending() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            step(&mut model);
+        }
     }
     assert!(
         !model.compiles_pending(),

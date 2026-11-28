@@ -117,6 +117,10 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     // warmup clock so cold shader compilation on large graphs does not consume the
     // background compile-drain budget.
     step(&mut model);
+    let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(|| (4 * seq).max(64));
     let warm = Instant::now();
     let mut warm_steps = 1u32;
     while warm.elapsed() < Duration::from_secs(240) {
@@ -126,25 +130,27 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         if !pending && warm_steps >= 2 * seq {
             break;
         }
-        if pending {
-            std::thread::sleep(Duration::from_millis(20));
+        if pending && warm.elapsed() >= Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
         }
-    }
-    let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| (4 * seq).max(32));
-    for _ in 0..settle_steps {
-        step(&mut model);
     }
     let drain = Instant::now();
-    while drain.elapsed() < Duration::from_secs(240) {
+    loop {
+        for _ in 0..settle_steps {
+            step(&mut model);
+        }
         let (_, _, pending) = model.replay_census().unwrap();
-        if !pending {
+        if !pending || drain.elapsed() >= Duration::from_secs(240) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
-        step(&mut model);
+        while drain.elapsed() < Duration::from_secs(240) {
+            let (_, _, pending) = model.replay_census().unwrap();
+            if !pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            step(&mut model);
+        }
     }
     let (schemes, nodes, pending) = model.replay_census().unwrap();
     assert!(!pending, "compiles still pending after warmup and settle");
@@ -236,6 +242,7 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         times[0] * 1e3,
     );
 
+    const PREFILL_PIPELINE_DEPTH: usize = 3;
     model.advance(1 + pos % 7, pos).unwrap();
     pos = (pos + 1) % seq;
     ctx.wait_until_idle().unwrap();
@@ -252,25 +259,31 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         if !pending && prefill_warm_steps >= 2 * seq {
             break;
         }
-        if pending {
-            std::thread::sleep(Duration::from_millis(20));
+        if pending && prefill_warm.elapsed() >= Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
-    for _ in 0..settle_steps.max(4) {
-        model.advance(1 + pos % 7, pos).unwrap();
-        pos = (pos + 1) % seq;
-    }
-    ctx.wait_until_idle().unwrap();
     let prefill_drain = Instant::now();
-    while prefill_drain.elapsed() < Duration::from_secs(240) {
+    loop {
+        for _ in 0..settle_steps.max(4) {
+            model.advance(1 + pos % 7, pos).unwrap();
+            pos = (pos + 1) % seq;
+        }
+        ctx.wait_until_idle().unwrap();
         let (_, _, pending) = model.prefill_replay_census().unwrap();
-        if !pending {
+        if !pending || prefill_drain.elapsed() >= Duration::from_secs(240) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
-        model.advance(1 + pos % 7, pos).unwrap();
-        pos = (pos + 1) % seq;
-        ctx.wait_until_idle().unwrap();
+        while prefill_drain.elapsed() < Duration::from_secs(240) {
+            let (_, _, pending) = model.prefill_replay_census().unwrap();
+            if !pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            model.advance(1 + pos % 7, pos).unwrap();
+            pos = (pos + 1) % seq;
+            ctx.wait_until_idle().unwrap();
+        }
     }
     let (prefill_schemes, prefill_nodes, prefill_pending) = model.prefill_replay_census().unwrap();
     assert!(
@@ -282,9 +295,12 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     let prefill_gpu_before = ctx.gpu_timing();
     let prefill_cpu_before = thread_cpu_ns();
     let prefill_wall = Instant::now();
+    let mut prefill_times = Vec::with_capacity(timed_steps as usize);
     for _ in 0..timed_steps {
+        let t = Instant::now();
         model.advance(1 + pos % 7, pos).unwrap();
         pos = (pos + 1) % seq;
+        prefill_times.push(t.elapsed().as_secs_f64());
     }
     ctx.wait_until_idle().unwrap();
     let prefill_elapsed = prefill_wall.elapsed().as_secs_f64();
@@ -308,14 +324,25 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         prefill_topology, 0,
         "prefill steady-state window re-recorded topology {prefill_topology} times"
     );
+    let steady_start = PREFILL_PIPELINE_DEPTH.min(prefill_times.len().saturating_sub(1));
+    let mut paced_times = prefill_times[steady_start..].to_vec();
+    paced_times.sort_by(f64::total_cmp);
     let prefill_mean = prefill_elapsed / f64::from(timed_steps);
+    let prefill_median = paced_times[paced_times.len() / 2];
+    let prefill_p10 = paced_times[paced_times.len() / 10];
+    let prefill_p90 = paced_times[(paced_times.len() * 9) / 10];
     println!(
         "BENCH {name}_prefill lp_threads={} warm_steps={prefill_warm_steps} settle_steps={settle_steps} timed_steps={timed_steps} \
          submits/token={prefill_schemes} executed_nodes/token={prefill_nodes} records={prefill_records} \
-         mean {:.2} ms ({:.2} tok/s) host_cpu {prefill_host_ms:.2} ms {prefill_gpu_summary}",
+         median {:.2} ms ({:.2} tok/s) mean {:.2} ms ({:.2} tok/s) p10 {:.2} ms p90 {:.2} ms min {:.2} ms host_cpu {prefill_host_ms:.2} ms {prefill_gpu_summary}",
         std::env::var("LP_NUM_THREADS").unwrap_or_else(|_| "default".into()),
+        prefill_median * 1e3,
+        1.0 / prefill_median,
         prefill_mean * 1e3,
         1.0 / prefill_mean,
+        prefill_p10 * 1e3,
+        prefill_p90 * 1e3,
+        paced_times[0] * 1e3,
     );
 }
 
