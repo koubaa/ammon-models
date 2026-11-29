@@ -169,6 +169,39 @@ jobs:
       - name: Regenerate the transformers reference and compare
         run: python tools/ref/reference.py --check
 
+  smollm2-reference-sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    defaults:
+      run:
+        working-directory: models/smollm2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: models/inkling/tools/ref/requirements.lock
+      - name: Cache SmolLM2 assets
+        uses: actions/cache@v4
+        with:
+          path: models/smollm2/assets
+          key: smollm2-${{ hashFiles('models/smollm2/tools/fetch_assets.py') }}
+      - run: python tools/fetch_assets.py
+      - run: python -m pip install -r ../inkling/tools/ref/requirements.lock
+      - name: Sample
+        run: |
+          cpu="$(lscpu | sed -n 's/^Model name: *//p')"
+          flags="$(grep -o -w -E 'avx512f|avx2' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          if python tools/ref/reference_unpinned.py --check > /tmp/old.txt 2>&1; then old=pass; else old="FAIL $(grep -o 'differ by .*' /tmp/old.txt | head -1)"; fi
+          if python tools/ref/reference.py --check > /tmp/new.txt 2>&1; then new=pass; else new="FAIL $(grep -o 'differ by .*\|ids.*' /tmp/new.txt | head -1)"; fi
+          echo "SAMPLE shard=${{ matrix.shard }} cpu=[$cpu] flags=[$flags] unpinned=$old pinned=$new" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$new" = pass
+
   smollm2-lavapipe:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
