@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 ///
 /// The weights are the checkpoint's BF16 values, widened exactly on the device,
 /// so what remains is f32 summation order and transcendental rounding. The
-/// largest error seen is 1.8e-4 (Metal, Relaxed, fused); lavapipe sees 7e-5
-/// unfused and 1.5e-4 fused. 5e-4 keeps about 3x headroom over that and stays
+/// largest error seen is 1.7e-4 (lavapipe, Relaxed, fused); lavapipe sees 1.3e-4
+/// unfused and Metal 1.5e-4 fused. 5e-4 keeps about 3x headroom over that and stays
 /// 24x under the reference's smallest greedy margin (0.012), so a misread
 /// weight or a wrong rotary layout, which move logits by far more, fail.
 const LOGIT_ATOL: f32 = 5e-4;
