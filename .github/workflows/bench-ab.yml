@@ -1,15 +1,16 @@
 # TEMP: measurement only; reverted before this branch is left.
 #
-# metal-ab / lavapipe-ab: on one runner, interleave the benches of four complete
+# metal-ab / lavapipe-ab: on one runner, interleave the benches of five complete
 # trees, each built against its own Ammon and Goldy, so runner-to-runner variance
 # cancels:
 #   pre32      ammon-models 4f2d3217 with its pins (Ammon ce6f13f6, Goldy f1139f9d)
 #   main       ammon-models ba7a020c with its pins (Ammon dc2615e2, Goldy 3068f1cc)
 #   goldy-379  ammon-models ba7a020c, Ammon dc2615e2, Goldy 4ff333eb (#379 merged)
 #   goldy-now  ammon-models ba7a020c, Ammon dc2615e2, Goldy 5412eb3d (#396 merged)
+#   goldy-394  ammon-models ba7a020c, Ammon dc2615e2, Goldy 4cb0f96a (#394 merged)
 #
 # metal-tests / lavapipe-tests: the ci.yml GPU and host tests of ba7a020c against
-# the two newer Goldy commits.
+# Goldy 4cb0f96a (the first run of this workflow covered 4ff333eb and 5412eb3d).
 
 name: bench-ab
 
@@ -44,7 +45,7 @@ jobs:
         with:
           path: ammon-models/models/smollm2/assets
           key: smollm2-${{ hashFiles('ammon-models/models/smollm2/tools/fetch_assets.py') }}
-      - name: Fetch assets and build the four trees
+      - name: Fetch assets and build the five trees
         working-directory: ammon-models
         run: |
           set -euo pipefail
@@ -95,7 +96,7 @@ jobs:
         with:
           path: ammon-models/models/smollm2/assets
           key: smollm2-${{ hashFiles('ammon-models/models/smollm2/tools/fetch_assets.py') }}
-      - name: Fetch assets and build the four trees
+      - name: Fetch assets and build the five trees
         working-directory: ammon-models
         run: |
           set -euo pipefail
@@ -125,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        goldy: [4ff333eb99efbcdc4e283b2761664235d981e1a9, 5412eb3d079042e874763c05ca1326c0e13354bc]
+        goldy: [4cb0f96acc1f4c1d0ab6f8efed1259b22a0a4ea4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -175,7 +176,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        goldy: [4ff333eb99efbcdc4e283b2761664235d981e1a9, 5412eb3d079042e874763c05ca1326c0e13354bc]
+        goldy: [4cb0f96acc1f4c1d0ab6f8efed1259b22a0a4ea4]
     steps:
       - uses: actions/checkout@v4
         with:
