@@ -120,7 +120,13 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| (4 * seq).max(64));
+        .unwrap_or_else(|| {
+            if name == "micro" {
+                256
+            } else {
+                (4 * seq).max(64)
+            }
+        });
     let warm = Instant::now();
     let mut warm_steps = 1u32;
     while warm.elapsed() < Duration::from_secs(240) {
