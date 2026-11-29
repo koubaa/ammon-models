@@ -78,6 +78,26 @@ fn thread_cpu_ns() -> u64 {
     0
 }
 
+fn format_gpu_overlap(
+    before: goldy::ContextGpuTiming,
+    after: goldy::ContextGpuTiming,
+    wall_secs: f64,
+    steps: u32,
+) -> String {
+    let cbs = after
+        .completed_command_buffers
+        .saturating_sub(before.completed_command_buffers);
+    if cbs == 0 || steps == 0 || wall_secs <= 0.0 {
+        return "gpu_busy n/a".into();
+    }
+    let busy_ns = after.busy_ns.saturating_sub(before.busy_ns);
+    let busy_secs = (busy_ns as f64 / 1e9).min(wall_secs);
+    let busy_ms = busy_secs * 1e3 / f64::from(steps);
+    let idle_pct = ((wall_secs - busy_secs).max(0.0) / wall_secs) * 100.0;
+    let cbs_per_tok = cbs as f64 / f64::from(steps);
+    format!("gpu_busy {busy_ms:.2} ms gpu_idle {idle_pct:.1}% gpu_cbs/token {cbs_per_tok:.1}")
+}
+
 fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     let device = create_runtime().expect("runtime");
     let ctx = device.create_context().unwrap();
@@ -93,8 +113,22 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         pos = (pos + 1) % seq;
         t.elapsed().as_secs_f64()
     };
+    // Prime initial pipeline compilation before starting the fusion/specialization
+    // warmup clock so cold shader compilation on large graphs does not consume the
+    // background compile-drain budget.
+    step(&mut model);
+    let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(|| {
+            if name == "micro" {
+                256
+            } else {
+                (4 * seq).max(64)
+            }
+        });
     let warm = Instant::now();
-    let mut warm_steps = 0u32;
+    let mut warm_steps = 1u32;
     while warm.elapsed() < Duration::from_secs(240) {
         step(&mut model);
         warm_steps += 1;
@@ -102,20 +136,27 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         if !pending && warm_steps >= 2 * seq {
             break;
         }
+        if pending && warm.elapsed() >= Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
-    let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| (4 * seq).max(32));
-    for _ in 0..settle_steps {
-        step(&mut model);
-    }
-    while warm.elapsed() < Duration::from_secs(240) {
+    let drain = Instant::now();
+    loop {
+        for _ in 0..settle_steps {
+            step(&mut model);
+        }
         let (_, _, pending) = model.replay_census().unwrap();
-        if !pending {
+        if !pending || drain.elapsed() >= Duration::from_secs(240) {
             break;
         }
-        step(&mut model);
+        while drain.elapsed() < Duration::from_secs(240) {
+            let (_, _, pending) = model.replay_census().unwrap();
+            if !pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            step(&mut model);
+        }
     }
     let (schemes, nodes, pending) = model.replay_census().unwrap();
     assert!(!pending, "compiles still pending after warmup and settle");
@@ -157,10 +198,17 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(if name == "micro" { 128 } else { 64 });
+    ctx.wait_until_idle().unwrap();
     let before = model.replay_totals().unwrap();
+    let gpu_before = ctx.gpu_timing();
     let cpu_before = thread_cpu_ns();
+    let wall_start = Instant::now();
     let mut times: Vec<f64> = (0..timed_steps).map(|_| step(&mut model)).collect();
+    ctx.wait_until_idle().unwrap();
+    let wall_secs = wall_start.elapsed().as_secs_f64();
     let host_ms = (thread_cpu_ns() - cpu_before) as f64 / 1e6 / f64::from(timed_steps);
+    let gpu_after = ctx.gpu_timing();
+    let gpu_summary = format_gpu_overlap(gpu_before, gpu_after, wall_secs, timed_steps);
     let after = model.replay_totals().unwrap();
     let records = after[0] - before[0];
     let topology_records = after[1] - before[1];
@@ -189,7 +237,7 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     println!(
         "BENCH {name} lp_threads={} warm_steps={warm_steps} settle_steps={settle_steps} timed_steps={timed_steps} \
          submits/token={schemes} executed_nodes/token={nodes} records={records} \
-         median {:.2} ms ({:.2} tok/s) mean {:.2} ms ({:.2} tok/s) p10 {:.2} ms p90 {:.2} ms min {:.2} ms host_cpu {host_ms:.2} ms",
+         median {:.2} ms ({:.2} tok/s) mean {:.2} ms ({:.2} tok/s) p10 {:.2} ms p90 {:.2} ms min {:.2} ms host_cpu {host_ms:.2} ms {gpu_summary}",
         std::env::var("LP_NUM_THREADS").unwrap_or_else(|_| "default".into()),
         median * 1e3,
         1.0 / median,
@@ -200,9 +248,13 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         times[0] * 1e3,
     );
 
+    const PREFILL_PIPELINE_DEPTH: usize = 3;
+    model.advance(1 + pos % 7, pos).unwrap();
+    pos = (pos + 1) % seq;
+    ctx.wait_until_idle().unwrap();
     let prefill_warm = Instant::now();
-    let mut prefill_warm_steps = 0u32;
-    while prefill_warm.elapsed() < Duration::from_secs(120) {
+    let mut prefill_warm_steps = 1u32;
+    while prefill_warm.elapsed() < Duration::from_secs(240) {
         for _ in 0..seq.max(4) {
             model.advance(1 + pos % 7, pos).unwrap();
             pos = (pos + 1) % seq;
@@ -213,37 +265,60 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         if !pending && prefill_warm_steps >= 2 * seq {
             break;
         }
+        if pending && prefill_warm.elapsed() >= Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
-    for _ in 0..settle_steps {
-        model.advance(1 + pos % 7, pos).unwrap();
-        pos = (pos + 1) % seq;
-    }
-    ctx.wait_until_idle().unwrap();
-    while prefill_warm.elapsed() < Duration::from_secs(120) {
+    let prefill_drain = Instant::now();
+    loop {
+        for _ in 0..settle_steps.max(4) {
+            model.advance(1 + pos % 7, pos).unwrap();
+            pos = (pos + 1) % seq;
+        }
+        ctx.wait_until_idle().unwrap();
         let (_, _, pending) = model.prefill_replay_census().unwrap();
-        if !pending {
+        if !pending || prefill_drain.elapsed() >= Duration::from_secs(240) {
             break;
         }
-        model.advance(1 + pos % 7, pos).unwrap();
-        pos = (pos + 1) % seq;
-        ctx.wait_until_idle().unwrap();
+        while prefill_drain.elapsed() < Duration::from_secs(240) {
+            let (_, _, pending) = model.prefill_replay_census().unwrap();
+            if !pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            model.advance(1 + pos % 7, pos).unwrap();
+            pos = (pos + 1) % seq;
+            ctx.wait_until_idle().unwrap();
+        }
     }
     let (prefill_schemes, prefill_nodes, prefill_pending) = model.prefill_replay_census().unwrap();
     assert!(
         !prefill_pending,
         "prefill compiles still pending after warmup and settle"
     );
+    ctx.wait_until_idle().unwrap();
     let prefill_before = model.prefill_replay_totals().unwrap();
+    let prefill_gpu_before = ctx.gpu_timing();
     let prefill_cpu_before = thread_cpu_ns();
     let prefill_wall = Instant::now();
+    let mut prefill_times = Vec::with_capacity(timed_steps as usize);
     for _ in 0..timed_steps {
+        let t = Instant::now();
         model.advance(1 + pos % 7, pos).unwrap();
         pos = (pos + 1) % seq;
+        prefill_times.push(t.elapsed().as_secs_f64());
     }
     ctx.wait_until_idle().unwrap();
     let prefill_elapsed = prefill_wall.elapsed().as_secs_f64();
     let prefill_host_ms =
         (thread_cpu_ns() - prefill_cpu_before) as f64 / 1e6 / f64::from(timed_steps);
+    let prefill_gpu_after = ctx.gpu_timing();
+    let prefill_gpu_summary = format_gpu_overlap(
+        prefill_gpu_before,
+        prefill_gpu_after,
+        prefill_elapsed,
+        timed_steps,
+    );
     let prefill_after = model.prefill_replay_totals().unwrap();
     let prefill_records = prefill_after[0] - prefill_before[0];
     let prefill_topology = prefill_after[1] - prefill_before[1];
@@ -255,14 +330,25 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         prefill_topology, 0,
         "prefill steady-state window re-recorded topology {prefill_topology} times"
     );
+    let steady_start = PREFILL_PIPELINE_DEPTH.min(prefill_times.len().saturating_sub(1));
+    let mut paced_times = prefill_times[steady_start..].to_vec();
+    paced_times.sort_by(f64::total_cmp);
     let prefill_mean = prefill_elapsed / f64::from(timed_steps);
+    let prefill_median = paced_times[paced_times.len() / 2];
+    let prefill_p10 = paced_times[paced_times.len() / 10];
+    let prefill_p90 = paced_times[(paced_times.len() * 9) / 10];
     println!(
         "BENCH {name}_prefill lp_threads={} warm_steps={prefill_warm_steps} settle_steps={settle_steps} timed_steps={timed_steps} \
          submits/token={prefill_schemes} executed_nodes/token={prefill_nodes} records={prefill_records} \
-         mean {:.2} ms ({:.2} tok/s) host_cpu {prefill_host_ms:.2} ms",
+         median {:.2} ms ({:.2} tok/s) mean {:.2} ms ({:.2} tok/s) p10 {:.2} ms p90 {:.2} ms min {:.2} ms host_cpu {prefill_host_ms:.2} ms {prefill_gpu_summary}",
         std::env::var("LP_NUM_THREADS").unwrap_or_else(|_| "default".into()),
+        prefill_median * 1e3,
+        1.0 / prefill_median,
         prefill_mean * 1e3,
         1.0 / prefill_mean,
+        prefill_p10 * 1e3,
+        prefill_p90 * 1e3,
+        paced_times[0] * 1e3,
     );
 }
 

@@ -73,6 +73,7 @@ impl DecoderModules {
 
 pub struct Model {
     pub config: Config,
+    ctx: goldy::Context,
     _tensors: ModelTensors,
     _modules: DecoderModules,
     worker: Scheme,
@@ -146,6 +147,7 @@ impl Model {
 
         Ok(Self {
             config,
+            ctx,
             _tensors: tensors,
             _modules: modules,
             worker,
@@ -199,6 +201,16 @@ impl Model {
     /// Dispatches and other nodes the worker submits per step, after fusion.
     pub fn executed_node_count(&self) -> usize {
         self.worker.executed_node_count()
+    }
+
+    /// Cumulative non-overlapping hardware GPU busy timing on this model's context.
+    pub fn gpu_timing(&self) -> goldy::ContextGpuTiming {
+        self.ctx.gpu_timing()
+    }
+
+    /// Wait until all submitted work on this model's context has retired.
+    pub fn wait_until_idle(&self) -> Result<()> {
+        Ok(self.ctx.wait_until_idle()?)
     }
 }
 
