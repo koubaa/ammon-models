@@ -1,6 +1,7 @@
 # TEMP: per-step micro decode times over a long window, with GPU power samples.
 # usage: trace.sh <cargo feature>
 set -eu
+set -o pipefail 2>/dev/null || true
 feature=$1
 python3 - <<'EOF'
 src = open("models/inkling/tests/bench.rs").read()
@@ -19,12 +20,10 @@ EOF
 cargo test --release -p inkling-goldy --features "$feature" --test bench_trace --no-run
 : > /tmp/trace.txt
 for run in 1 2; do
-  sudo powermetrics --samplers gpu_power -i 100 > /tmp/pm_$run.txt 2>&1 &
+  sudo -n powermetrics --samplers gpu_power -i 200 -n 150 > /tmp/pm_$run.txt 2>&1 < /dev/null &
   pm=$!
   AMMON_BENCH_SETTLE_STEPS=0 AMMON_BENCH_TIMED_STEPS=2048 cargo test --release -p inkling-goldy \
-    --features "$feature" --test bench_trace -- --ignored --nocapture --test-threads=1 bench_micro > /tmp/run.txt 2>&1 \
-    || { cat /tmp/run.txt; exit 1; }
-  sudo kill -INT $pm || true
+    --features "$feature" --test bench_trace -- --ignored --nocapture --test-threads=1 bench_micro 2>&1 | tee /tmp/run.txt | grep -v '^STEP'
   wait $pm || true
   grep -E '^(TRACE|STEP|BENCH micro )' /tmp/run.txt | sed "s/^/run=$run /" >> /tmp/trace.txt
 done
