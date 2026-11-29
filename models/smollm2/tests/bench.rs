@@ -12,10 +12,12 @@
 
 use ammon::sample_argmax;
 use smollm2_goldy::model::Model;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Context the bench cycles over, the same as the TinyStories bench.
 const BENCH_SEQ: u32 = 256;
+/// Warm-up steps after which a compile still outstanding fails the bench.
+const MAX_WARM_STEPS: u32 = 8192;
 /// `<|endoftext|>`, which also starts each cycle.
 const START: u32 = 0;
 
@@ -53,32 +55,34 @@ fn bench_smollm2_135m() {
         t.elapsed().as_secs_f64()
     };
 
-    let warm = Instant::now();
-    let mut warm_steps = 0u32;
-    while warm.elapsed() < Duration::from_secs(600) {
-        step(&mut model);
-        warm_steps += 1;
-        if !model.compiles_pending() && warm_steps >= BENCH_SEQ {
-            break;
-        }
-    }
     let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(64);
-    for _ in 0..settle_steps {
-        step(&mut model);
-    }
-    while warm.elapsed() < Duration::from_secs(600) {
+    // Block on outstanding compiles rather than stepping past them, so warm-up takes
+    // the same number of steps on every machine. The settle steps run back to back;
+    // if a compile started during them, warm up again.
+    let mut warm_steps = 0u32;
+    loop {
+        loop {
+            step(&mut model);
+            warm_steps += 1;
+            if !model.compiles_pending() && warm_steps >= BENCH_SEQ {
+                break;
+            }
+            assert!(
+                warm_steps < MAX_WARM_STEPS,
+                "compiles still pending after {warm_steps} warm-up steps"
+            );
+            model.wait_for_compiles();
+        }
+        for _ in 0..settle_steps {
+            step(&mut model);
+        }
         if !model.compiles_pending() {
             break;
         }
-        step(&mut model);
     }
-    assert!(
-        !model.compiles_pending(),
-        "compiles still pending after warmup and settle"
-    );
     let timed_steps = std::env::var("AMMON_BENCH_TIMED_STEPS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())

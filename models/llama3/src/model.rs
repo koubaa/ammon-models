@@ -193,6 +193,12 @@ impl Model {
         self.worker.compiles_pending()
     }
 
+    /// Block until the worker's background compiles have finished; see
+    /// [`Scheme::wait_for_compiles`]. Later steps swap them in.
+    pub fn wait_for_compiles(&mut self) {
+        self.worker.wait_for_compiles();
+    }
+
     /// What automatic fusion (on unless `GOLDY_FUSION=0`) runs as one dispatch.
     pub fn fusion_report(&self) -> FusionReport {
         self.worker.fusion_report()

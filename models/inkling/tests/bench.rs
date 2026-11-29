@@ -2,8 +2,10 @@
 //! `cargo test --release --features <backend> --test bench -- --ignored --nocapture --test-threads=1`.
 //!
 //! Each step cycles positions `0..seq`, so attention length averages over the window.
-//! Timing starts once no scheme has a fusion or specialization compile outstanding; on
-//! lavapipe that takes hundreds of steps, so earlier tok/s figures are not steady state.
+//! Timing starts once no scheme has a fusion or specialization compile outstanding and
+//! a settle window has run back to back after that. Warm-up blocks on outstanding
+//! compiles (`Scheme::wait_for_compiles`) instead of stepping past them, so it takes
+//! the same number of steps on every machine.
 //! `INKLING_FUSION_REPORT=<visit>` prints the token scheme's fusion regions
 //! (visits share that scheme) when `visit` is in range, and
 //! `INKLING_HOLD_SECS=<n>` keeps stepping for `n` seconds after warm-up (for `perf -p`),
@@ -98,6 +100,44 @@ fn format_gpu_overlap(
     format!("gpu_busy {busy_ms:.2} ms gpu_idle {idle_pct:.1}% gpu_cbs/token {cbs_per_tok:.1}")
 }
 
+/// Warm-up steps after which a compile still outstanding fails the bench.
+const MAX_WARM_STEPS: u32 = 4096;
+
+/// Step until no compile is outstanding, then `settle_steps` more, again if one started.
+///
+/// While a compile is outstanding the bench blocks on it rather than stepping, so the
+/// step count depends on the schemes and not on how fast the machine compiles. The
+/// settle steps run back to back. Returns the steps taken outside the settle windows.
+fn warm_up(
+    model: &mut TextModel,
+    min_steps: u32,
+    settle_steps: u32,
+    mut step: impl FnMut(&mut TextModel),
+    pending: impl Fn(&TextModel) -> bool,
+) -> u32 {
+    let mut steps = 0u32;
+    loop {
+        loop {
+            step(model);
+            steps += 1;
+            if !pending(model) && steps >= min_steps {
+                break;
+            }
+            assert!(
+                steps < MAX_WARM_STEPS,
+                "compiles still pending after {steps} warm-up steps"
+            );
+            model.wait_for_compiles();
+        }
+        for _ in 0..settle_steps {
+            step(model);
+        }
+        if !pending(model) {
+            return steps;
+        }
+    }
+}
+
 fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     let device = create_runtime().expect("runtime");
     let ctx = device.create_context().unwrap();
@@ -113,53 +153,20 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
         pos = (pos + 1) % seq;
         t.elapsed().as_secs_f64()
     };
-    // Prime initial pipeline compilation before starting the fusion/specialization
-    // warmup clock so cold shader compilation on large graphs does not consume the
-    // background compile-drain budget.
-    step(&mut model);
     let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            if name == "micro" {
-                256
-            } else {
-                (4 * seq).max(64)
-            }
-        });
-    let warm = Instant::now();
-    let mut warm_steps = 1u32;
-    while warm.elapsed() < Duration::from_secs(240) {
-        step(&mut model);
-        warm_steps += 1;
-        let (_, _, pending) = model.replay_census().unwrap();
-        if !pending && warm_steps >= 2 * seq {
-            break;
-        }
-        if pending && warm.elapsed() >= Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let drain = Instant::now();
-    loop {
-        for _ in 0..settle_steps {
-            step(&mut model);
-        }
-        let (_, _, pending) = model.replay_census().unwrap();
-        if !pending || drain.elapsed() >= Duration::from_secs(240) {
-            break;
-        }
-        while drain.elapsed() < Duration::from_secs(240) {
-            let (_, _, pending) = model.replay_census().unwrap();
-            if !pending {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            step(&mut model);
-        }
-    }
-    let (schemes, nodes, pending) = model.replay_census().unwrap();
-    assert!(!pending, "compiles still pending after warmup and settle");
+        .unwrap_or((4 * seq).max(32));
+    let warm_steps = warm_up(
+        &mut model,
+        2 * seq,
+        settle_steps,
+        |model| {
+            step(model);
+        },
+        |model| model.replay_census().unwrap().2,
+    );
+    let (schemes, nodes, _) = model.replay_census().unwrap();
     if let Ok(which) = std::env::var("INKLING_FUSION_REPORT") {
         let index: usize = which.parse().unwrap();
         if let Some((report, executed)) = model.visit_fusion(index) {
@@ -249,53 +256,17 @@ fn run(name: &str, spec: ForwardSpec, weights: &[u8]) {
     );
 
     const PREFILL_PIPELINE_DEPTH: usize = 3;
-    model.advance(1 + pos % 7, pos).unwrap();
-    pos = (pos + 1) % seq;
-    ctx.wait_until_idle().unwrap();
-    let prefill_warm = Instant::now();
-    let mut prefill_warm_steps = 1u32;
-    while prefill_warm.elapsed() < Duration::from_secs(240) {
-        for _ in 0..seq.max(4) {
+    let prefill_warm_steps = warm_up(
+        &mut model,
+        2 * seq,
+        settle_steps,
+        |model| {
             model.advance(1 + pos % 7, pos).unwrap();
             pos = (pos + 1) % seq;
-            prefill_warm_steps += 1;
-        }
-        ctx.wait_until_idle().unwrap();
-        let (_, _, pending) = model.prefill_replay_census().unwrap();
-        if !pending && prefill_warm_steps >= 2 * seq {
-            break;
-        }
-        if pending && prefill_warm.elapsed() >= Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let prefill_drain = Instant::now();
-    loop {
-        for _ in 0..settle_steps.max(4) {
-            model.advance(1 + pos % 7, pos).unwrap();
-            pos = (pos + 1) % seq;
-        }
-        ctx.wait_until_idle().unwrap();
-        let (_, _, pending) = model.prefill_replay_census().unwrap();
-        if !pending || prefill_drain.elapsed() >= Duration::from_secs(240) {
-            break;
-        }
-        while prefill_drain.elapsed() < Duration::from_secs(240) {
-            let (_, _, pending) = model.prefill_replay_census().unwrap();
-            if !pending {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            model.advance(1 + pos % 7, pos).unwrap();
-            pos = (pos + 1) % seq;
-            ctx.wait_until_idle().unwrap();
-        }
-    }
-    let (prefill_schemes, prefill_nodes, prefill_pending) = model.prefill_replay_census().unwrap();
-    assert!(
-        !prefill_pending,
-        "prefill compiles still pending after warmup and settle"
+        },
+        |model| model.prefill_replay_census().unwrap().2,
     );
+    let (prefill_schemes, prefill_nodes, _) = model.prefill_replay_census().unwrap();
     ctx.wait_until_idle().unwrap();
     let prefill_before = model.prefill_replay_totals().unwrap();
     let prefill_gpu_before = ctx.gpu_timing();

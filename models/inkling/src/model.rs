@@ -53,9 +53,11 @@ struct Visit {
 /// Maximum prefill tokens queued ahead of the GPU in [`TextModel::advance`].
 ///
 /// Triple buffering keeps two full tokens queued behind the active one so the
-/// GPU never idles between prompt tokens, while bounding `DepositExchangePool`
-/// backings (so every slot's retained command buffer warms up and replays with
-/// `records == 0`) and staying well inside Metal's 64-command-buffer queue cap.
+/// GPU never idles between prompt tokens, and stays well inside Metal's
+/// 64-command-buffer queue cap. The prefill deposit keeps this many staging
+/// backings and writes them in turn, so the retained slot for each records in
+/// the first tokens and later tokens replay with `records == 0`, however fast
+/// the GPU retires them.
 const PREFILL_PIPELINE_DEPTH: usize = 3;
 
 /// Device buffers the recorded schemes read. Several fields are never named
@@ -269,6 +271,15 @@ impl TextModel {
     pub fn prefill_replay_census(&self) -> Option<(usize, usize, bool)> {
         let scheme = &self.graph.as_ref()?.prefill_token;
         Some((1, scheme.executed_node_count(), scheme.compiles_pending()))
+    }
+
+    /// Block until every background compile on the token and prefill schemes has
+    /// finished; see [`Scheme::wait_for_compiles`]. Later steps swap them in.
+    pub fn wait_for_compiles(&mut self) {
+        if let Some(graph) = self.graph.as_mut() {
+            graph.token.wait_for_compiles();
+            graph.prefill_token.wait_for_compiles();
+        }
     }
 
     /// Replay counters for the token scheme: records, topology records, clean
@@ -591,9 +602,10 @@ impl TextModel {
         let mut prefill_token = Scheme::new(ctx);
         configure_inference_scheme(&mut prefill_token);
         prefill_token.set_automatic_fusion(true);
-        let prefill_deposit = exchange.bind_deposit(
+        let prefill_deposit = exchange.bind_deposit_with_depth(
             &mut prefill_token,
             ammon::kernels::DecodeStep::deposit_target(&step),
+            PREFILL_PIPELINE_DEPTH,
         )?;
         self.record_backbone(
             &mut prefill_token,
