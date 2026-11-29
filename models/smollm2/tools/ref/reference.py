@@ -10,20 +10,29 @@ continuation and keeps the top logits at every position.
     python tools/ref/reference.py            # rewrite tests/data/reference.json
     python tools/ref/reference.py --check    # fail if the committed file differs
 
-`--check` compares token ids exactly and logits to 1e-4, since CPU kernels may
-round differently across machines.
+`--check` compares token ids exactly and logits to 1e-4.
+
+MKL and ATen pick kernels by CPU, and on x86 the default AVX-512 and AVX2 paths
+disagree by up to 1.4e-4 on these logits, so the fixture would depend on the
+runner's CPU. Both are pinned to their portable paths below, which give the
+same bits on every x86 CPU at any thread count. They must be set before torch
+loads MKL.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 
-import torch
-import transformers
-from transformers import AutoTokenizer, LlamaForCausalLM
+os.environ["MKL_CBWR"] = "COMPATIBLE,STRICT"
+os.environ["ATEN_CPU_CAPABILITY"] = "default"
+
+import torch  # noqa: E402
+import transformers  # noqa: E402
+from transformers import AutoTokenizer, LlamaForCausalLM  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets"
