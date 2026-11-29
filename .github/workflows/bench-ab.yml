@@ -1,8 +1,7 @@
 # TEMP: experiments for the bench fix; reverted before merge.
 #
-# metal-settle: on one runner, micro decode under this branch's harness (new)
-# and main's (#32) at several AMMON_BENCH_SETTLE_STEPS, interleaved, against the
-# same Goldy build (3068f1cc plus the additive Scheme::wait_for_compiles patch).
+# metal-trace: per-step micro decode times over 2048 back-to-back steps with
+# no settle window, alongside powermetrics GPU samples.
 
 name: bench-ab
 
@@ -13,13 +12,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  metal-settle:
+  metal-trace:
     runs-on: macos-15
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,13 +43,15 @@ jobs:
         run: |
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize hw.model || true
           system_profiler SPDisplaysDataType SPHardwareDataType | grep -E "Chipset|Cores|Metal|Model|Memory|Chip" || true
-      - name: Settle sweep (Relaxed)
+      - name: Per-step trace (Relaxed)
         working-directory: ammon-models
         env:
           AMMON_ARITHMETIC_POLICY: relaxed
           SHARD: ${{ matrix.shard }}
-        run: sh .github/ab/settle.sh metal 4
+        run: sh .github/ab/trace.sh metal
       - uses: actions/upload-artifact@v4
         with:
-          name: metal-settle-${{ matrix.shard }}
-          path: /tmp/ab.txt
+          name: metal-trace-${{ matrix.shard }}
+          path: |
+            /tmp/trace.txt
+            /tmp/pm_*.txt
