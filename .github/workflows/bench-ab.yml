@@ -1,0 +1,172 @@
+# TEMP: experiments for the bench and reference fixes; reverted before merge.
+#
+# metal-ab / lavapipe-ab: on one runner, interleave three bench harnesses
+# against the same Goldy build (main's pin 3068f1cc plus the additive
+# Scheme::wait_for_compiles patch), so runner-to-runner variance cancels:
+#   pre32  bench.rs before #32 (no sleeps)
+#   main   bench.rs on main after #32 (10 ms sleeps while compiles pend)
+#   new    this branch (blocks on Scheme::wait_for_compiles, no sleeps)
+#
+# reference-cpus: the SmolLM2 transformers reference on many hosted runners,
+# logging the CPU and MKL's code path, then the unpinned check against main's
+# fixture at 1e-4 and the pinned check against this branch's fixture.
+
+name: bench-ab
+
+on:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  metal-ab:
+    runs-on: macos-15
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ammon-models
+          fetch-depth: 0
+      - name: Ammon dc2615e2, Goldy 3068f1cc plus the wait patch
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/koubaa/ammon ammon
+          git -C ammon checkout -q dc2615e2ec93fefd4fb6e72b772cdad926583ebb
+          git clone -q https://github.com/koubaa/goldy goldy
+          git -C goldy checkout -q 3068f1cc6f80a3edf4f0d88ce92e954a65096409
+          git -C goldy apply "$PWD/ammon-models/.github/ab/goldy-wait.patch"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache TinyStories assets
+        uses: actions/cache@v4
+        with:
+          path: ammon-models/models/llama3/models
+          key: tinystories-${{ hashFiles('ammon-models/models/llama3/tools/fetch_assets.py') }}
+      - name: Cache SmolLM2 assets
+        uses: actions/cache@v4
+        with:
+          path: ammon-models/models/smollm2/assets
+          key: smollm2-${{ hashFiles('ammon-models/models/smollm2/tools/fetch_assets.py') }}
+      - name: Fetch assets and write the harness variants
+        working-directory: ammon-models
+        run: |
+          set -euo pipefail
+          python3 models/llama3/tools/fetch_assets.py --only required
+          python3 models/smollm2/tools/fetch_assets.py
+          sh .github/ab/variants.sh
+          cargo test --release -p inkling-goldy -p llama3-goldy -p smollm2-goldy --features metal --no-run
+      - name: Machine
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize hw.model || true
+          system_profiler SPDisplaysDataType SPHardwareDataType | grep -E "Chipset|Cores|Metal|Model|Memory|Chip" || true
+      - name: Interleaved rounds (Relaxed)
+        working-directory: ammon-models
+        env:
+          AMMON_ARITHMETIC_POLICY: relaxed
+          SHARD: ${{ matrix.shard }}
+        run: sh .github/ab/rounds.sh metal 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-ab-${{ matrix.shard }}
+          path: /tmp/ab.txt
+
+  lavapipe-ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ammon-models
+          fetch-depth: 0
+      - name: Ammon dc2615e2, Goldy 3068f1cc plus the wait patch
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/koubaa/ammon ammon
+          git -C ammon checkout -q dc2615e2ec93fefd4fb6e72b772cdad926583ebb
+          git clone -q https://github.com/koubaa/goldy goldy
+          git -C goldy checkout -q 3068f1cc6f80a3edf4f0d88ce92e954a65096409
+          git -C goldy apply "$PWD/ammon-models/.github/ab/goldy-wait.patch"
+      - uses: ./ammon-models/.github/actions/lavapipe
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache TinyStories assets
+        uses: actions/cache@v4
+        with:
+          path: ammon-models/models/llama3/models
+          key: tinystories-${{ hashFiles('ammon-models/models/llama3/tools/fetch_assets.py') }}
+      - name: Cache SmolLM2 assets
+        uses: actions/cache@v4
+        with:
+          path: ammon-models/models/smollm2/assets
+          key: smollm2-${{ hashFiles('ammon-models/models/smollm2/tools/fetch_assets.py') }}
+      - name: Fetch assets and write the harness variants
+        working-directory: ammon-models
+        run: |
+          set -euo pipefail
+          python3 models/llama3/tools/fetch_assets.py --only required
+          python3 models/smollm2/tools/fetch_assets.py
+          sh .github/ab/variants.sh
+          cargo test --release -p inkling-goldy -p llama3-goldy -p smollm2-goldy --features vulkan --no-run
+          lscpu | grep -E "Model name|^CPU\(s\)"
+      - name: Interleaved rounds (Relaxed)
+        working-directory: ammon-models
+        env:
+          AMMON_ARITHMETIC_POLICY: relaxed
+          SHARD: ${{ matrix.shard }}
+        run: sh .github/ab/rounds.sh vulkan 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lavapipe-ab-${{ matrix.shard }}
+          path: /tmp/ab.txt
+
+  reference-cpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    defaults:
+      run:
+        working-directory: models/smollm2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: models/inkling/tools/ref/requirements.lock
+      - name: Cache SmolLM2 assets
+        uses: actions/cache@v4
+        with:
+          path: models/smollm2/assets
+          key: smollm2-${{ hashFiles('models/smollm2/tools/fetch_assets.py') }}
+      - name: Fetch SmolLM2-135M
+        run: python tools/fetch_assets.py
+      - name: Install the pinned CPU reference environment
+        run: python -m pip install -r ../inkling/tools/ref/requirements.lock
+      - name: CPU and MKL code path
+        run: |
+          lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)"
+          echo "avx512f: $(grep -c avx512f /proc/cpuinfo || true) cpus"
+          MKL_VERBOSE=1 python -c "import torch; a = torch.ones(64, 64); a @ a" 2>&1 | grep -m1 "oneMKL" || true
+          python -c "import torch; print('ATen', torch.backends.cpu.get_cpu_capability())"
+      - name: Unpinned check against main's fixture (1e-4)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          git show ba7a020c:models/smollm2/tests/data/reference.json > tests/data/reference_main.json
+          git show 4f2d3217:models/smollm2/tools/ref/reference.py \
+            | sed 's/"reference.json"/"reference_main.json"/' > tools/ref/reference_unpinned.py
+          python tools/ref/reference_unpinned.py --check
+      - name: Pinned check against this branch's fixture (1e-4)
+        run: python tools/ref/reference.py --check
