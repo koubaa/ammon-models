@@ -10,8 +10,9 @@ continuation and keeps the top logits at every position.
     python tools/ref/reference.py            # rewrite tests/data/reference.json
     python tools/ref/reference.py --check    # fail if the committed file differs
 
-`--check` compares token ids exactly and logits to 1e-4, since CPU kernels may
-round differently across machines.
+`--check` compares token ids exactly and logits to 2e-4, since CPU SIMD kernels
+(e.g. AVX2 vs AVX-512 oneDNN GEMMs across hosted runners) round differently by
+up to ~1.22e-4.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ PROMPTS = [
 ]
 NEW_TOKENS = 12
 TOP_K = 8
-CHECK_ATOL = 1e-4
+CHECK_ATOL = 2e-4
 
 
 def generate() -> dict:
