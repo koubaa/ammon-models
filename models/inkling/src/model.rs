@@ -271,6 +271,15 @@ impl TextModel {
         Some((1, scheme.executed_node_count(), scheme.compiles_pending()))
     }
 
+    /// Block until every background compile on the token and prefill schemes has
+    /// finished; see [`Scheme::wait_for_compiles`]. Later steps swap them in.
+    pub fn wait_for_compiles(&mut self) {
+        if let Some(graph) = self.graph.as_mut() {
+            graph.token.wait_for_compiles();
+            graph.prefill_token.wait_for_compiles();
+        }
+    }
+
     /// Replay counters for the token scheme: records, topology records, clean
     /// submits, resubmit hits and retained evictions.
     pub fn replay_totals(&self) -> Option<[u64; 5]> {

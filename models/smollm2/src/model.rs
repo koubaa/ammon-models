@@ -203,6 +203,12 @@ impl Model {
         self.worker.compiles_pending()
     }
 
+    /// Block until specialization and fusion compiles have finished; see
+    /// [`Scheme::wait_for_compiles`]. Later steps swap them in.
+    pub fn wait_for_compiles(&mut self) {
+        self.worker.wait_for_compiles();
+    }
+
     pub fn fusion_report(&self) -> FusionReport {
         self.worker.fusion_report()
     }

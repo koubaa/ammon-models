@@ -3,9 +3,9 @@
 //!
 //! Each step feeds the previous argmax and cycles positions `0..seq_len`, so the
 //! attention length averages over the whole context. Timing starts once no
-//! specialization or fusion compile is outstanding. `host_cpu` is the stepping
-//! thread's CPU time per token, so it separates submit cost from waiting on the
-//! device.
+//! specialization or fusion compile is outstanding and a settle window has run
+//! after that. `host_cpu` is the stepping thread's CPU time per token, so it
+//! separates submit cost from waiting on the device.
 
 #![cfg(feature = "gpu")]
 
@@ -13,7 +13,10 @@ use ammon::sample_argmax;
 use llama3_goldy::checkpoint::Checkpoint;
 use llama3_goldy::model::Model;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+/// Warm-up steps after which a compile still outstanding fails the bench.
+const MAX_WARM_STEPS: u32 = 8192;
 
 /// Nanoseconds this thread has spent on a CPU (`CLOCK_THREAD_CPUTIME_ID`).
 #[cfg(unix)]
@@ -79,44 +82,34 @@ fn bench_stories15m() {
         t.elapsed().as_secs_f64()
     };
 
-    step(&mut model);
     let settle_steps = std::env::var("AMMON_BENCH_SETTLE_STEPS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(64);
-    let warm = Instant::now();
-    let mut warm_steps = 1u32;
-    while warm.elapsed() < Duration::from_secs(300) {
-        step(&mut model);
-        warm_steps += 1;
-        let pending = model.compiles_pending();
-        if !pending && warm_steps >= 2 * seq {
-            break;
-        }
-        if pending && warm.elapsed() >= Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let drain = Instant::now();
+    // Block on outstanding compiles rather than stepping past them, so warm-up takes
+    // the same number of steps on every machine. The settle steps run back to back;
+    // if a compile started during them, warm up again.
+    let mut warm_steps = 0u32;
     loop {
+        loop {
+            step(&mut model);
+            warm_steps += 1;
+            if !model.compiles_pending() && warm_steps >= 2 * seq {
+                break;
+            }
+            assert!(
+                warm_steps < MAX_WARM_STEPS,
+                "compiles still pending after {warm_steps} warm-up steps"
+            );
+            model.wait_for_compiles();
+        }
         for _ in 0..settle_steps {
             step(&mut model);
         }
-        if !model.compiles_pending() || drain.elapsed() >= Duration::from_secs(300) {
+        if !model.compiles_pending() {
             break;
         }
-        while drain.elapsed() < Duration::from_secs(300) {
-            if !model.compiles_pending() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            step(&mut model);
-        }
     }
-    assert!(
-        !model.compiles_pending(),
-        "compiles still pending after warmup and settle"
-    );
     let timed_steps = std::env::var("AMMON_BENCH_SETTLE_TIMED_STEPS")
         .ok()
         .or_else(|| std::env::var("AMMON_BENCH_TIMED_STEPS").ok())
