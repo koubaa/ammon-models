@@ -1,0 +1,120 @@
+# One-shot same-runner A/B of the lavapipe steady-state benches.
+# A: ammon-models 22e09dcf + goldy 4a81030d
+# B: ammon-models 87003418 + goldy 8bb54463
+# Dispatched by hand. Not part of pull_request CI.
+
+name: lavapipe-ab
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      AMMON_ARITHMETIC_POLICY: relaxed
+    steps:
+      - name: Install lavapipe
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake pkg-config unzip \
+            libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-tools
+          lvp="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          test -n "$lvp"
+          echo "VK_ICD_FILENAMES=$lvp" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$lvp" >> "$GITHUB_ENV"
+          {
+            echo "### Host"
+            echo '```'
+            lscpu
+            echo "nproc=$(nproc)"
+            echo '```'
+            echo "### Vulkan"
+            echo '```'
+            DISPLAY= vulkaninfo --summary
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check out both trees
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/src"
+          mkdir -p "$src"
+          git clone https://github.com/koubaa/ammon-models.git "$src/ammon-models"
+          git clone https://github.com/koubaa/goldy.git "$src/goldy"
+          git clone https://github.com/koubaa/ammon.git "$src/ammon"
+          git -C "$src/ammon-models" fetch origin \
+            22e09dcfe5b159ab906a3301f55ab912c7c5a8a4 \
+            8700341893822c3f97e1a13c5131ad45e3e0b086
+          git -C "$src/goldy" fetch origin \
+            4a81030db08f8ff29bc8cb862aab1004734d0b36 \
+            8bb544635ba63ddc8a62db2392926ab376af3793
+          git -C "$src/ammon" fetch origin dc2615e2ec93fefd4fb6e72b772cdad926583ebb
+          setup() {
+            local tag="$1" models="$2" goldy="$3"
+            local base="$RUNNER_TEMP/ab/$tag"
+            mkdir -p "$base"
+            git -C "$src/ammon-models" worktree add --detach "$base/ammon-models" "$models"
+            git -C "$src/goldy" worktree add --detach "$base/goldy" "$goldy"
+            git -C "$src/ammon" worktree add --detach "$base/ammon" dc2615e2ec93fefd4fb6e72b772cdad926583ebb
+            git -C "$base/ammon-models" rev-parse HEAD
+            git -C "$base/goldy" rev-parse HEAD
+            git -C "$base/ammon" rev-parse HEAD
+          }
+          setup A 22e09dcfe5b159ab906a3301f55ab912c7c5a8a4 4a81030db08f8ff29bc8cb862aab1004734d0b36
+          setup B 8700341893822c3f97e1a13c5131ad45e3e0b086 8bb544635ba63ddc8a62db2392926ab376af3793
+
+      - name: Fetch bench assets once and share them
+        run: |
+          set -euo pipefail
+          a="$RUNNER_TEMP/ab/A/ammon-models"
+          b="$RUNNER_TEMP/ab/B/ammon-models"
+          (cd "$a" && sh models/inkling/tools/fetch_tokenizer.sh)
+          (cd "$a/models/llama3" && python3 tools/fetch_assets.py --only required)
+          mkdir -p "$b/models/inkling" "$b/models/llama3"
+          cp -a "$a/models/inkling/tokenizer.json" "$b/models/inkling/" || true
+          # The fetch script may drop the tokenizer next to the tool or under assets.
+          find "$a/models/inkling" -name 'tokenizer.json' -print
+          tok="$(find "$a/models/inkling" -name 'tokenizer.json' | head -1)"
+          test -n "$tok"
+          rel="${tok#"$a"/}"
+          mkdir -p "$b/$(dirname "$rel")"
+          cp -a "$tok" "$b/$rel"
+          cp -a "$a/models/llama3/models" "$b/models/llama3/models"
+
+      - name: Compile both release benches
+        run: |
+          set -euo pipefail
+          compile() {
+            local tag="$1"
+            local dir="$RUNNER_TEMP/ab/$tag/ammon-models"
+            echo "=== compile $tag ==="
+            cd "$dir"
+            cargo test --release -p inkling-goldy --features vulkan --test bench --no-run
+            cargo test --release -p llama3-goldy --features vulkan --test bench --no-run
+          }
+          compile A
+          compile B
+
+      - name: Interleaved steady-state rounds
+        run: |
+          set -euo pipefail
+          run_one() {
+            local round="$1" tag="$2" pkg="$3"
+            local dir="$RUNNER_TEMP/ab/$tag/ammon-models"
+            echo "=== ROUND $round $tag $pkg ==="
+            cd "$dir"
+            cargo test --release -p "$pkg" --features vulkan --test bench \
+              -- --ignored --nocapture --test-threads=1
+          }
+          for round in 1 2 3; do
+            run_one "$round" A inkling-goldy
+            run_one "$round" B inkling-goldy
+            run_one "$round" A llama3-goldy
+            run_one "$round" B llama3-goldy
+          done
