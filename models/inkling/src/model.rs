@@ -254,16 +254,14 @@ impl TextModel {
         Ok(())
     }
 
-    /// Submits per token, executed dispatch nodes per token, and whether the
-    /// token scheme still has a fusion or specialization compile outstanding.
+    /// Submits per token, executed dispatch nodes per token, and whether a
+    /// background fusion or specialization compile is still outstanding.
     ///
     /// One scheme records the whole token, and the logits read is that submit.
-    /// Prefill pending is [`Self::prefill_replay_census`]. An unsubmitted
-    /// scheme stays pending until automatic fusion plans, so the decode
-    /// warmup must not wait on `prefill_token`.
     pub fn replay_census(&self) -> Option<(usize, usize, bool)> {
         let graph = self.graph.as_ref()?;
-        Some((1, graph.token.executed_node_count(), graph.token.compiles_pending()))
+        let pending = graph.token.compiles_pending() || graph.prefill_token.compiles_pending();
+        Some((1, graph.token.executed_node_count(), pending))
     }
 
     /// Submits per prefill token, executed dispatch nodes per prefill token, and
