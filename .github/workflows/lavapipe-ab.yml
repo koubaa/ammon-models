@@ -6,7 +6,8 @@
 name: lavapipe-ab
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [cursor/lavapipe-ab-f9ee]
 
 jobs:
   ab:
